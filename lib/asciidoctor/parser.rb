@@ -26,6 +26,10 @@ module Asciidoctor
 class Parser
   include Logging
 
+  BlockDepthKey = :asciidoctor_block_depth
+
+  BlockDepthMax = 128
+
   BlockMatchData = Struct.new :context, :masq, :tip, :terminator
 
   # String for matching tab character
@@ -96,6 +100,7 @@ class Parser
   #
   # returns the Document object
   def self.parse reader, document, options = {}
+    ::Thread.current[BlockDepthKey] = 0
     block_attributes = parse_document_header reader, document, (header_only = options[:header_only])
 
     # NOTE don't use a postfix conditional here as it's known to confuse JRuby in certain circumstances
@@ -502,6 +507,8 @@ class Parser
   # Returns a Block object built from the parsed content of the processed
   # lines, or nothing if no block is found.
   def self.next_block reader, parent, attributes = {}, options = {}
+    ::Thread.current[BlockDepthKey] = next_depth = (depth = ::Thread.current[BlockDepthKey] || 0) + 1
+
     # skip ahead to the block content; bail if we've reached the end of the reader
     return unless (skipped = reader.skip_blank_lines)
 
@@ -691,19 +698,31 @@ class Parser
 
       elsif UnorderedListRx.match? this_line
         reader.unshift_line this_line
-        attributes['style'] = style = 'bibliography' if !style && Section === parent && parent.sectname == 'bibliography'
-        block = parse_list reader, :ulist, parent, style
+        if next_depth > BlockDepthMax
+          block = parse_as_paragraph reader, parent, indented, attributes
+        else
+          attributes['style'] = style = 'bibliography' if !style && Section === parent && parent.sectname == 'bibliography'
+          block = parse_list reader, :ulist, parent, style
+        end
         break
 
       elsif OrderedListRx.match? this_line
         reader.unshift_line this_line
-        block = parse_list reader, :olist, parent, style, start: (attributes.delete 'start')
-        attributes['style'] = block.style if block.style
+        if next_depth > BlockDepthMax
+          block = parse_as_paragraph reader, parent, indented, attributes
+        else
+          block = parse_list reader, :olist, parent, style, start: (attributes.delete 'start')
+          attributes['style'] = block.style if block.style
+        end
         break
 
       elsif ((this_line.include? '::') || (this_line.include? ';;')) && DescriptionListRx =~ this_line
         reader.unshift_line this_line
-        block = parse_description_list reader, $~, parent
+        if next_depth > BlockDepthMax
+          block = parse_as_paragraph reader, parent, indented, attributes
+        else
+          block = parse_description_list reader, $~, parent
+        end
         break
 
       elsif (style == 'float' || style == 'discrete') && (Compliance.underline_style_section_titles ?
@@ -956,6 +975,8 @@ class Parser
     end
 
     block
+  ensure
+    ::Thread.current[BlockDepthKey] = depth
   end
 
   def self.read_paragraph_lines reader, break_at_list, opts = {}
@@ -1005,6 +1026,7 @@ class Parser
     # NOTE line matches the tip when delimiter is minimum length or fenced code
     context, masq = DELIMITED_BLOCKS[tip]
     if context && (line_len == tip_len || (uniform? (line.slice 1, line_len), DELIMITED_BLOCK_TAILS[tip], (line_len - 1))) # rubocop:disable Style/GuardClause
+      return if (::Thread.current[BlockDepthKey] || 0) > BlockDepthMax
       return_match_data ? (BlockMatchData.new context, masq, tip, line) : true
     end
   end
@@ -1394,6 +1416,12 @@ class Parser
     end
 
     dlist ? [[list_term], (list_item.text? || list_item.blocks? ? list_item : nil)] : list_item
+  end
+
+  def self.parse_as_paragraph reader, parent, indented, attributes
+    lines = read_paragraph_lines reader, false, skip_line_comments: true
+    adjust_indentation! lines if indented
+    block = Block.new parent, :paragraph, content_model: :simple, source: lines, attributes: attributes
   end
 
   # Internal: Collect the lines belonging to the current list item, navigating
